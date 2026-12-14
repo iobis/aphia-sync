@@ -19,27 +19,46 @@ The different scripts on this repository rely on a function `aphiasync.worms.bui
 - WRiMS: download WRiMS specific WoRMS export.
 - HAB: download HAB specific WoRMS export.
 
-## PostgreSQL table
+## Building assets
 
-To create a PostgreSQL table in the OBIS database, use `scripts/create_postgres.py`. Make sure to update the table name and data sources.
+### Full rebuild
 
-Swap tables:
+- PostgreSQL: `scripts/create_postgres.py` (set table name and WoRMS sources).
+- SQLite: `scripts/create_sqlite.py` (uses <https://github.com/gnames/gnparser> for canonical names).
 
+### Safe incremental update
+
+Use `scripts/update_assets.py` to add compatible new species and fill missing `valid_AphiaID` values for alternative representations **without** rebuilding the backbone.
+
+- Starts from the current production SQLite (`worms_parsed.db`) and live `obis.aphia`, so curated taxonomy (e.g. seagrass) is preserved.
+- Writes a new draft SQLite and recreates `obis.aphia_staging` with the additions.
+- Run with the local package on `PYTHONPATH` so site-packages `aphiasync` is not used:
+
+```bash
+PYTHONPATH=. python3 scripts/update_assets.py
 ```
+
+For a full seagrass-family replace from a WoRMS export, use `scripts/update_seagrass_assets.py` separately (that path can change accepted names).
+
+## Deploying assets
+
+There is no automated deploy. After verifying the draft SQLite and `obis.aphia_staging`:
+
+**1. SQLite (Airflow taxon matching)**
+
+```bash
+scp "/Volumes/acasis/worms/worms_draft_20261203.db" root@obisr.iode.vliz.be:/data/airflow/data/worms_parsed.db
+```
+
+Also refresh local/shared copies used by other tools (e.g. `/Volumes/acasis/worms/worms_parsed.db`, eDNA QC) if needed.
+
+**2. PostgreSQL (portal)**
+
+```sql
 BEGIN;
-ALTER TABLE aphia RENAME TO aphia_old;
-ALTER TABLE aphia_dev RENAME TO aphia;
+ALTER TABLE obis.aphia RENAME TO aphia_20261203;
+ALTER TABLE obis.aphia_staging RENAME TO aphia;
 COMMIT;
-```
-
-## SQLite database
-
-To create the SQLite database for taxon matching, use `scripts/create_sqlite`. This uses <https://github.com/gnames/gnparser> to add the canonical name for each record.
-
-Upload:
-
-```
-scp worms_parsed.db root@*:/data/airflow/data/worms_parsed.db
 ```
 
 ## Taxon matching

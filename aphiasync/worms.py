@@ -115,6 +115,69 @@ def resolve_valid_names(worms_map: dict) -> None:
         obj["valid_authority"] = worms_map[valid_id]["authority"] if worms_map[valid_id]["authority"] != "" else None
 
 
+def _nominate_infraspecific_targets(scientificname: str) -> set[str]:
+    """Nominate forms WoRMS uses as accepted for some alternative representations."""
+    parts = scientificname.split()
+    if len(parts) < 2:
+        return set()
+    last = parts[-1]
+    return {
+        f"{scientificname} {last}",
+        f"{scientificname} var. {last}",
+        f"{scientificname} subsp. {last}",
+        f"{scientificname} f. {last}",
+    }
+
+
+def fill_missing_valid_aphia_ids(worms_map: dict) -> dict:
+    """Fill valid_AphiaID for alternative representations with blank acceptedNameUsageID.
+
+    Some WoRMS DwC-A rows (e.g. Eurytemora affinis 104872) are alternative representations
+    whose acceptedNameUsageID is empty even though REST exposes a valid_AphiaID pointing at
+    the nominate accepted infraspecific child. When that child is uniquely present under the
+    parent in the export, set valid_AphiaID to it.
+
+    Returns aphiaid -> record for rows that were filled (before valid_name resolution).
+    """
+    children: dict[str, list[str]] = {}
+    for taxon_id, obj in worms_map.items():
+        parent_id = obj.get("parentNameUsageID")
+        if parent_id is None:
+            continue
+        children.setdefault(str(parent_id), []).append(taxon_id)
+
+    filled = {}
+    for taxon_id, obj in worms_map.items():
+        if obj.get("valid_AphiaID") is not None:
+            continue
+        status = obj.get("status")
+        if status is None or str(status).strip().lower() != "alternative representation":
+            continue
+        name = obj.get("scientificname") or ""
+        targets = _nominate_infraspecific_targets(name)
+        if not targets:
+            continue
+        hits = []
+        for child_id in children.get(taxon_id, []):
+            child = worms_map[child_id]
+            child_status = child.get("status")
+            if child_status is None or str(child_status).strip().lower() != "accepted":
+                continue
+            if (child.get("scientificname") or "") in targets:
+                hits.append(child_id)
+        if len(hits) != 1:
+            continue
+        obj["valid_AphiaID"] = int(hits[0])
+        filled[taxon_id] = obj
+
+    if filled:
+        logging.info(
+            "Filled valid_AphiaID for %s alternative representations with blank acceptedNameUsageID",
+            len(filled),
+        )
+    return filled
+
+
 def merge_species_profile(export_path: str, worms_map: dict) -> None:
     with open(os.path.join(export_path, "speciesprofile.txt")) as csvfile:
         reader = csv.DictReader(csvfile, delimiter="\t")
@@ -129,11 +192,14 @@ def merge_species_profile(export_path: str, worms_map: dict) -> None:
             worms_map[taxon_id]["isExtinct"] = int(row["isExtinct"]) if row["isExtinct"] != "" else None
 
 
-def build_worms_map(export_paths: list[str]):
+def build_worms_map(export_paths: list[str], filled_valid_out: dict | None = None):
     """Load one or more WoRMS export directories.
 
     All taxon.txt rows are merged first (later exports overwrite earlier on the same Aphia ID),
     then classification ranks are propagated from parents once on the combined map.
+
+    If filled_valid_out is provided, it is updated with alternative-representation rows whose
+    valid_AphiaID was inferred from a nominate accepted child (export gap fill).
     """
     if not export_paths:
         raise ValueError("export_paths must contain at least one path")
@@ -146,7 +212,11 @@ def build_worms_map(export_paths: list[str]):
     logging.info("Propagating ranks on merged WoRMS map (%s taxa)", len(worms_map))
     parents_map = rebuild_parents_map(worms_map)
     propagate_ranks(worms_map, parents_map)
+    filled = fill_missing_valid_aphia_ids(worms_map)
     resolve_valid_names(worms_map)
+    if filled_valid_out is not None:
+        for taxon_id in filled:
+            filled_valid_out[taxon_id] = worms_map[taxon_id]
 
     for export_path in export_paths:
         logging.info(f"Merging speciesprofile.txt from {export_path}")
@@ -155,9 +225,9 @@ def build_worms_map(export_paths: list[str]):
     return worms_map
 
 
-def build_worms_map_from_export(export_path: str):
+def build_worms_map_from_export(export_path: str, filled_valid_out: dict | None = None):
     """Load a single WoRMS export directory (same semantics as build_worms_map with one path)."""
-    return build_worms_map([export_path])
+    return build_worms_map([export_path], filled_valid_out=filled_valid_out)
 
 
 def int_if_not_none(value):

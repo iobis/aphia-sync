@@ -1,12 +1,21 @@
 from dotenv import load_dotenv
 from aphiasync.aphiainfo import AphiaInfo
 from aphiasync.sync import sync_dict
-from aphiasync.worms import build_worms_map, export_to_sqlite, RANKS, CLASSIFICATION_FIELDS, RECORD_FIELDS
+from aphiasync.worms import (
+    build_worms_map,
+    export_to_sqlite,
+    fill_missing_valid_aphia_ids,
+    resolve_valid_names,
+    RANKS,
+    CLASSIFICATION_FIELDS,
+    RECORD_FIELDS,
+)
 from aphiasync.util import update_hab, update_wrims, update_redlist_by_name, update_external
 import copy
 import json
 import logging
 import os
+import sqlite3
 import psycopg2
 import psycopg2.extras
 from termcolor import colored
@@ -329,6 +338,50 @@ def merge_new_species_into_old_when_compatible(old_worms_map, new_worms_map):
 
 
 POSTGRES_BATCH_SIZE = 10000
+POSTGRES_SCHEMA = "obis"
+POSTGRES_SOURCE_TABLE = "aphia"
+POSTGRES_TABLE = "aphia_staging"
+
+# Production-matching SQLite that already includes the seagrass overlay. Never rebuild
+# the full backbone from raw WoRMS exports here — that would regress curated taxonomy.
+SAFE_SQLITE_BASE = "/Volumes/acasis/worms/worms_parsed.db"
+OUTPUT_SQLITE = "/Volumes/acasis/worms/worms_draft_20261203.db"
+
+SEAGRASS_VERIFY_IDS = ("145796", "1873041", "495082")
+
+
+def load_worms_map_from_sqlite(sqlite_path: str) -> dict:
+    """Load parsed.record JSON into a worms_map keyed by AphiaID string."""
+    logging.info("Loading safe base worms map from %s", sqlite_path)
+    con = sqlite3.connect(sqlite_path)
+    con.row_factory = sqlite3.Row
+    cur = con.cursor()
+    cur.execute("SELECT aphiaid, record FROM parsed")
+    worms_map = {}
+    for row in cur:
+        worms_map[str(row["aphiaid"])] = json.loads(row["record"])
+    con.close()
+    logging.info("Loaded %s taxa from SQLite base", len(worms_map))
+    return worms_map
+
+
+def verify_no_seagrass_regression(base_before: dict, base_after: dict) -> None:
+    """Abort if curated seagrass acceptance was changed by this run."""
+    for tid in SEAGRASS_VERIFY_IDS:
+        before = base_before.get(tid)
+        after = base_after.get(tid)
+        if before is None and after is None:
+            continue
+        if before is None or after is None:
+            raise SystemExit(f"Seagrass verify ID {tid} appeared/disappeared; refusing to write assets")
+        keys = ("scientificname", "status", "valid_AphiaID")
+        b = tuple(before.get(k) for k in keys)
+        a = tuple(after.get(k) for k in keys)
+        if b != a:
+            raise SystemExit(
+                f"Seagrass regression on {tid}: before={b} after={a}; refusing to write assets"
+            )
+    logging.info(colored("Seagrass verify IDs unchanged vs safe base", "green"))
 
 
 def int_if_not_none(value):
@@ -353,7 +406,46 @@ def _worms_obj_to_aphia_row(aphiaid: str, obj: dict) -> dict:
     }
 
 
-def insert_additions_into_postgres(additions: dict, table: str, schema: str = "obis", batch_size: int = POSTGRES_BATCH_SIZE):
+def postgres_connect():
+    return psycopg2.connect(
+        "host='%s' dbname='%s' user='%s' password='%s' options='-c statement_timeout=%s'"
+        % (
+            os.getenv("DB_HOST"),
+            os.getenv("DB_DB"),
+            os.getenv("DB_USER"),
+            os.getenv("DB_PASSWORD"),
+            os.getenv("DB_TIMEOUT"),
+        )
+    )
+
+
+def recreate_staging_from_aphia(
+    schema: str = POSTGRES_SCHEMA,
+    source: str = POSTGRES_SOURCE_TABLE,
+    staging: str = POSTGRES_TABLE,
+) -> None:
+    """Drop and recreate staging as a full copy of aphia, including indexes and constraints."""
+    logging.info("Recreating %s.%s from %s.%s (INCLUDING ALL)", schema, staging, schema, source)
+    conn = postgres_connect()
+    cur = conn.cursor()
+    cur.execute(f"DROP TABLE IF EXISTS {schema}.{staging}")
+    cur.execute(f"CREATE TABLE {schema}.{staging} (LIKE {schema}.{source} INCLUDING ALL)")
+    logging.info("Copying all rows from %s.%s into %s.%s", schema, source, schema, staging)
+    cur.execute(f"INSERT INTO {schema}.{staging} SELECT * FROM {schema}.{source}")
+    conn.commit()
+    cur.execute(f"SELECT COUNT(*) FROM {schema}.{staging}")
+    n = cur.fetchone()[0]
+    cur.close()
+    conn.close()
+    logging.info("Created %s.%s with %s rows (structure + indexes from %s)", schema, staging, n, source)
+
+
+def insert_additions_into_postgres(
+    additions: dict,
+    table: str = POSTGRES_TABLE,
+    schema: str = POSTGRES_SCHEMA,
+    batch_size: int = POSTGRES_BATCH_SIZE,
+):
     """Insert merge additions into an existing obis aphia table (e.g. a staging copy of production)."""
     if not additions:
         logging.info("No additions to insert into postgres")
@@ -375,16 +467,7 @@ def insert_additions_into_postgres(additions: dict, table: str, schema: str = "o
             ncbi_id = EXCLUDED.ncbi_id;
     """
 
-    conn = psycopg2.connect(
-        "host='%s' dbname='%s' user='%s' password='%s' options='-c statement_timeout=%s'"
-        % (
-            os.getenv("DB_HOST"),
-            os.getenv("DB_DB"),
-            os.getenv("DB_USER"),
-            os.getenv("DB_PASSWORD"),
-            os.getenv("DB_TIMEOUT"),
-        )
-    )
+    conn = postgres_connect()
     cur = conn.cursor()
     records = []
     for index, aphiaid in enumerate(additions):
@@ -402,7 +485,10 @@ def insert_additions_into_postgres(additions: dict, table: str, schema: str = "o
 
 
 def main():
-    # Before running: download OBIS and GBIF WoRMS exports, check other tables in case of decoration
+    # Safe update = preserve curated production taxonomy (incl. seagrass), then only:
+    #   1) compatible new species from a newer WoRMS export
+    #   2) missing valid_AphiaID fills for alternative representations
+    # Never rebuild the backbone or seagrass clade from raw WoRMS in this script.
 
     old_sources = [
         "/Volumes/acasis/worms/WoRMS_DwC-A_20250911",
@@ -415,8 +501,7 @@ def main():
     update_external(old_worms_map, "data/external.tsv")
 
     new_sources = [
-        "/Volumes/acasis/worms/WoRMS_DwC-A_20260509",
-        "/Volumes/acasis/worms/WoRMS_OBIS_20260509",
+        "/Volumes/acasis/worms/Aphia_OBIS_2026-12-01",
     ]
     new_worms_map = build_worms_map(new_sources)
     update_redlist_by_name(new_worms_map, "data/redlist.tsv")
@@ -426,11 +511,31 @@ def main():
 
     additions = merge_new_species_into_old_when_compatible(old_worms_map, new_worms_map)
 
-    # old_worms_map.update(additions)
-    # db_path = "/Volumes/acasis/worms/worms_draft_20260522.db"
-    # export_to_sqlite(old_worms_map, db_path)
+    safe_base = load_worms_map_from_sqlite(SAFE_SQLITE_BASE)
+    seagrass_snapshot = {tid: copy.deepcopy(safe_base[tid]) for tid in SEAGRASS_VERIFY_IDS if tid in safe_base}
 
-    insert_additions_into_postgres(additions, "aphia_staging")
+    safe_base.update(copy.deepcopy(additions))
+    filled_valid = fill_missing_valid_aphia_ids(safe_base)
+    resolve_valid_names(safe_base)
+    filled_valid = {tid: safe_base[tid] for tid in filled_valid}
+
+    verify_no_seagrass_regression(seagrass_snapshot, safe_base)
+
+    if os.path.exists(OUTPUT_SQLITE):
+        logging.warning("Removing existing %s before export (avoid stale rows)", OUTPUT_SQLITE)
+        os.remove(OUTPUT_SQLITE)
+    export_to_sqlite(safe_base, OUTPUT_SQLITE)
+
+    # Staging = live aphia (curated seagrass) + additions + valid_AphiaID fills only.
+    recreate_staging_from_aphia()
+    staging_upserts = {**filled_valid, **additions}
+    logging.info(
+        "Upserting %s rows into staging (%s valid_AphiaID fills, %s additions; seagrass left as live)",
+        len(staging_upserts),
+        len(filled_valid),
+        len(additions),
+    )
+    insert_additions_into_postgres(staging_upserts)
 
 
 if __name__ == "__main__":
